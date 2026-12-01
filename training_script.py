@@ -1050,14 +1050,10 @@ if __name__ == "__main__":
         optimizer.load_state_dict(optimizer_state)
 
     logging.info("Initialized model architecture")
-    
-    if global_rank == 0:
-        # wandb.watch() is intentionally not used here -- its hooks are
-        # unreliable on a torch.compile'd + DDP-wrapped model (this is what
-        # produced zero gradient observations and only one incidental
-        # parameter snapshot in the previous run). Manual logging via
-        # log_param_and_grad_stats() inside the training loop replaces it.
-        pass
+
+    # wandb.watch() is intentionally not used here -- its hooks are unreliable on a torch.compile'd + DDP-wrapped model (this is what
+    # produced zero gradient observations and only one incidental parameter snapshot in the previous run). Manual logging via
+    # log_param_and_grad_stats() inside the training loop replaces it.
 
     try:
         logging.info(f"Starting model training")
