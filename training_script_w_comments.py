@@ -285,47 +285,54 @@ def _classify_param(name):
 
 def log_param_and_grad_stats(raw_model, global_step, log_histograms=False):
     """
-    Logs per-layer, per-component parameter and gradient statistics to wandb.
-
-    Call this AFTER loss.backward() (so .grad is populated for the fully
-    accumulated step) and BEFORE optimizer.zero_grad() clears it. Reads
-    straight off raw_model -- the uncompiled, un-DDP-wrapped reference --
-    rather than via wandb.watch()'s hooks. Hooks registered on a
-    torch.compile'd + DDP-wrapped model are unreliable here (this is why the
-    previous run logged zero gradient observations and only one incidental
-    parameter snapshot): dynamo's graph tracing and DDP's own
-    gradient-reduction hooks both compete for the same tensors, and can
-    silently drop wandb's hooks. This function has no such dependency --
-    it's just a direct, synchronous read of already-synced tensors.
-
-    Grads are already the DDP all-reduced (averaged) values by the time
-    backward() returns, so this only needs to run on rank 0 to get the
-    correct global picture.
+    Logs per-layer, per-component param and grad stats to wandb, pooled over every
+    parameter in the group (e.g. attention = W_query + W_key + W_value + out_proj).
+    Call after backward() and before zero_grad(), on rank 0 only.
     """
+    groups = {}   # (kind, prefix) -> running sums
+
+    # def accumulate(kind, prefix, t):
+        #     t = t.detach().double()         # The double() here and (t * t) below both make fp64 copies of every tensor
+        #     g = groups.setdefault((kind, prefix), {"n": 0, "sum": 0.0, "sumsq": 0.0, "absmax": 0.0})
+        #     g["n"] += t.numel()
+        #     g["sum"] = g["sum"] + t.sum()
+        #     g["sumsq"] = g["sumsq"] + (t * t).sum()
+        #     g["absmax"] = torch.maximum(torch.as_tensor(g["absmax"], device=t.device), t.abs().max())
+    ##$ Replaced the above commented-out method with the below method
+
+    def accumulate(kind, prefix, t):
+        t = t.detach()              
+        g = groups.setdefault((kind, prefix), {"n": 0, "sum": 0.0, "sumsq": 0.0, "absmax": 0.0})
+        g["n"] += t.numel()
+        g["sum"] = g["sum"] + t.sum().double()
+        g["sumsq"] = g["sumsq"] + torch.linalg.vector_norm(t).double() ** 2
+        g["absmax"] = torch.maximum(torch.as_tensor(g["absmax"], device=t.device),
+                                    torch.linalg.vector_norm(t, ord=float("inf")))
+
     log_dict = {"global_step": global_step}
 
     for name, param in raw_model.named_parameters():
         layer_label, component = _classify_param(name)
         prefix = f"{layer_label}/{component}"
 
-        data = param.data.detach()
-        log_dict[f"params/{prefix}/mean"] = data.mean().item()
-        log_dict[f"params/{prefix}/std"] = data.std().item()
-        log_dict[f"params/{prefix}/abs_max"] = data.abs().max().item()
-        log_dict[f"params/{prefix}/norm"] = data.norm().item()
+        accumulate("params", prefix, param.data)
+        if param.grad is not None:
+            accumulate("grads", prefix, param.grad)
 
         if log_histograms:
-            log_dict[f"params_hist/{prefix}"] = wandb.Histogram(data.cpu().numpy())
+            # histograms stay per parameter: key by the full name so nothing is overwritten
+            log_dict[f"params_hist/{name}"] = wandb.Histogram(param.data.float().cpu().numpy())
+            if param.grad is not None:
+                log_dict[f"grads_hist/{name}"] = wandb.Histogram(param.grad.float().cpu().numpy())
 
-        if param.grad is not None:
-            grad = param.grad.detach()
-            log_dict[f"grads/{prefix}/mean"] = grad.mean().item()
-            log_dict[f"grads/{prefix}/std"] = grad.std().item()
-            log_dict[f"grads/{prefix}/abs_max"] = grad.abs().max().item()
-            log_dict[f"grads/{prefix}/norm"] = grad.norm().item()
-
-            if log_histograms:
-                log_dict[f"grads_hist/{prefix}"] = wandb.Histogram(grad.cpu().numpy())
+    for (kind, prefix), g in groups.items():
+        n = g["n"]
+        mean = g["sum"] / n
+        var = (g["sumsq"] / n - mean * mean).clamp_min(0.0)
+        log_dict[f"{kind}/{prefix}/mean"] = mean.item()
+        log_dict[f"{kind}/{prefix}/std"] = var.sqrt().item()
+        log_dict[f"{kind}/{prefix}/abs_max"] = g["absmax"].item()
+        log_dict[f"{kind}/{prefix}/norm"] = g["sumsq"].sqrt().item()   # L2 norm of the whole group
 
     wandb.log(log_dict)
 
@@ -509,6 +516,7 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
         step_start = time.perf_counter()    # perf_counter() provides the highest available resolution (on the OS), allowing for good performance calculation
         h2d_events = []
         gpu_start_event = None
+        grad_norm_max = 0.0         # Initializing to capture the highest gradient size before clipping
         
         wait_start = time.perf_counter()
         for i, (tokens,) in enumerate(train_iter):      # One step of this loop is one microbatch of data
@@ -585,7 +593,10 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
                     param_group['lr'] = lr                          # Setting the learning rate in the optimizer param group
 
                 with record_function("GRADIENT_CLIPPING"):
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)        # Clipping gradients to a maximum of one
+                    # torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)        # Clipping gradients to a maximum of one
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    grad_norm_max = max(grad_norm_max, grad_norm.item())        # Getting the max grad norm, as logging is done only once in 10 steps
+                    # Calling item() here is fine, as there is a torch.cuda.synchronize() later in this branch
 
                 with record_function("OPTIMIZER_STEP"):
                     optimizer.step()                                # Updating model parameters
@@ -656,7 +667,8 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
                     # 2. Performance Instrumentation (Every 100 steps)
                     if global_step % args.perf_log_freq_steps == 0:
                         ##$ The torch.cuda.synchronize step can be moved here, since it's a blocker and need not be run on every step.
-                        # The values that it calulates are only used in this logging branch.
+                        # The values that it calculates are only used in this logging branch.
+                        # However, it'll mean measuring performance after every 10 steps. It's also a very small performance gain.
                         logging.info(
                             f"[Perf] step={global_step} "
                             f"wall={step_s:.3f}s "
@@ -685,6 +697,8 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
                     # Push to WandB if there is data to log this step
                     if log_dict:
                         wandb.log(log_dict)
+                        grad_norm_max = 0.0         # Resetting to calculate max grad norm for the next ten steps
+
 
             # Advance profiler once per microbatch. With accumulation_steps=4,
             # this makes no_sync() microbatches distinct from the final NCCL step.
@@ -1041,7 +1055,7 @@ if __name__ == "__main__":
     # Both raw_model and model point to the same set of weights, but raw_model skips both wrappers, so it is \
     # fine for checkpointing and evaluation, but not for training.
     
-    ##$ It would've been better to wrap raw_model in DDP first and then compile it. 
+    ##$ It would've been better to wrap raw_model in DDP first and then compile it. Note: Or maybe not. That order might lead to additional recompiles. The existing order is used in nanoGPT.
     # This would've grouped params (from many layers) into buckets and averaged (via all-reduce) those layers' gradients.
     # The all-reduce would've run parallely with the gradient calculation of the earlier layers.
     # The model weight updation (optimizer.step()) is only possible when all gradients have been calculated.
@@ -1056,17 +1070,20 @@ if __name__ == "__main__":
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, fused=True)
     # With fused=True, one kernel does updates all weights. This leads to fewer kernel launches (similar to compiling the model).
-    ##$ It would've been better to apply weight decays only to 2-D weight matrices and leave out RMSNorm and embeddings. 
-    # With a 400M model, the effect of decaying all params (including RMSNorm and embeddings) is small. 
+    
 
     if optimizer_state is not None:
         optimizer.load_state_dict(optimizer_state)
 
     logging.info("Initialized model architecture")
-
-    # wandb.watch() is intentionally not used here -- its hooks are unreliable on a torch.compile'd + DDP-wrapped model (this is what
-    # produced zero gradient observations and only one incidental parameter snapshot in the previous run). Manual logging via
-    # log_param_and_grad_stats() inside the training loop replaces it.
+    
+    if global_rank == 0:
+        # wandb.watch() is intentionally not used here -- its hooks are
+        # unreliable on a torch.compile'd + DDP-wrapped model (this is what
+        # produced zero gradient observations and only one incidental
+        # parameter snapshot in the previous run). Manual logging via
+        # log_param_and_grad_stats() inside the training loop replaces it.
+        pass
 
     try:
         logging.info(f"Starting model training")
