@@ -1,3 +1,8 @@
+"""
+This file is nearly identical to the model objects script on the feature/main_run branch.
+The difference is that this file doesn't use gradient checkpointing.
+"""
+
 import torch.nn as nn
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -8,8 +13,7 @@ class FeedForward(nn.Module):
     def __init__(self, cfg, ffn_bias:bool=False):
         super().__init__()
 
-        # Calculate hidden dim once and cast to integer; this scaling (SwiGLU uses 3 weight matrices instead of 2) \
-        # is to keep the parameter count roughly equal to a standard MLP
+        # Calculate hidden dim once and cast to integer
         hidden_dim = int(8 * cfg["emb_dim"] / 3)
 
         self.w_gate = nn.Linear(cfg["emb_dim"], hidden_dim, bias = ffn_bias)
@@ -18,7 +22,6 @@ class FeedForward(nn.Module):
         self.w_down.is_residual_proj = True  # Tag for residual scaling
 
     def forward(self, x):
-        # SwiGLU feed-forward block; Swish/SiLU with Gated Linear Unit (GLU)
         x_gate = self.w_gate(x)
         x_gate_swish = nn.functional.silu(x_gate)           # SiLU does z/(1+e^(-z)) or z*sigmoid(z); SiLU stands for Sigmoid Linear Unit
         x_up = self.w_up(x)
@@ -207,12 +210,8 @@ class GPTModel(nn.Module):
         x = self.drop_emb(x)
         # x = self.trf_blocks(x)           # Output dims: (b, num_tokens, d_out)
         
-        # Pass each block through activation checkpointing during training (gradient checkpointing)
         for block in self.trf_blocks:
-            if self.training:
-                x = checkpoint(block, x, use_reentrant=False)
-            else:
-                x = block(x)
+            x = block(x)                    # Removed checkpoint activation
         
         x = self.final_norm(x)           # same dims as above
         logits = self.out_head(x)         # Output dims: (b, num_tokens, vocab_size)
