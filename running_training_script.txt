@@ -1,0 +1,49 @@
+
+# 1. Start a tmux session (everything below runs inside it)
+tmux new -s training
+
+
+# 2. Keep W&B's run folder on the container disk (avoids the cross-device error on runpod)
+mkdir -p /root/wandb_runs
+export WANDB_DIR=/root/wandb_runs
+
+
+# 3. Log in to W&B (paste the key from https://wandb.ai/authorize; nothing shows while pasting)
+wandb login --relogin --host https://api.wandb.ai
+
+
+# 4. NCCL settings
+export NCCL_P2P_DISABLE=1
+export NCCL_IB_DISABLE=1
+
+
+# 5. torchrun commands 
+
+# a. training without the profiler
+
+torchrun --standalone --nproc_per_node=4 training_script.py \
+  --training_data_path /workspace/shards \
+  --save_model_to_path /workspace/checkpoints \
+  --max_steps 48500 \
+  --batch_size 6 \
+  --accumulation_steps 8 \
+  --perf_log_freq_steps 100 \
+  --eval_freq_steps 250 \
+  2>&1 | tee train_log.txt
+  
+
+# b. training with the profiler (for 20 steps)
+
+torchrun --standalone --nproc_per_node=4 training_script.py \
+  --training_data_path /workspace/shards \
+  --save_model_to_path /workspace/checkpoints \
+  --max_steps 48500 \
+  --batch_size 12 \
+  --accumulation_steps 4 \
+  --perf_log_freq_steps 100 \
+  --eval_freq_steps 250 \
+  --profile_start_step 47000 \
+  --profile_num_steps 20 \
+  --profile_dir /workspace/profiler_traces \
+  2>&1 | tee train_log.txt
+  
