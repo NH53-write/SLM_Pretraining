@@ -140,27 +140,31 @@ def create_streaming_dataloader(data_path, batch_size=2, num_workers=4, is_val=F
             nodesplitter=wds.split_by_node,     # Splits shards across GPUs/ranks. It reads rank and world size from torch.distributed (dist)
             workersplitter=wds.split_by_worker   # Splits each rank's shards (again) across its DataLoader worker processes, using torch.utils.data.get_worker_info().
         )
-        .shuffle(1000)
+        .shuffle(1000)                      # This keeps a local buffer of 1000 samples and shuffles them. Note that this shuffle is not seeded and has some variation whenever the training is resumed.
         .decode()                           # Converts raw bytes into Python objects
         .to_tuple("tokens.npy")             # To read .tar shards that contain dictionaries of raw bytes and returns a tuple; tokens.npy and __key__ were dictionary keys used while creating the dataset
         # Replace the lambda with partial (lambda functions cannot be pickled, whereas partial(function_call) can be pickled):
         .compose(partial(pack_tokens, context_length=context_length))       # compose is required to transform one sample into one output. While packing, a long document can become many chunks, and many short docs can be merged into one chunk
-        .batched(batch_size, partial=False)
+        .batched(batch_size, partial=False)         # Discards short batches
     )
+    # The compose() is packing on the fly. It concatenates documents and cuts them into context_length chunks. It concatenates documents and cuts them into context_length chunks.
+    # The shuffle(1000) can only shuffle across 1000 samples. To achieve better shuffling (across the dataset), random.shuffle(all_shards) is run earlier. 
+    # Since compose() comes after shuffle(), the samples within a batch are shuffled. 
 
     if epoch_length_batches is not None:
-        dataset = dataset.with_epoch(epoch_length_batches)   # fixes the length
+        dataset = dataset.with_epoch(epoch_length_batches)   # fixes the length; the length is the number of 
         # with_epoch applies per DataLoader worker. Each DataLoader worker gets a copy of the wds.WebDataset pipeline, and the above lines stops each copy after items=epoch_length_batches
 
     # 4. Wrap in a standard PyTorch DataLoader
     dataloader = DataLoader(
         dataset, 
         batch_size=None,  # Must be None because WebDataset handles the batching
-        num_workers=num_workers,      # In the function call, num_workers = args.num_gpu_workers, which is 4. This is 
+        num_workers=num_workers,      # In the function call, num_workers = args.num_gpu_workers, which is 4. This is epoch length per GPU.
         pin_memory=True,
         prefetch_factor=8       # This keeps 8 batches loaded (per worker). With num_workers=4, this leads to 32 batches in page-locked CPU memory (with int64, 32 batches is ~17 MB)
         # The dataloader runs on the CPU; with pin_memory=True and prefetch_factor=8, batches of data are made available to be copied to the GPU
     )
+    # Each DataLoader worker on each rank has its own buffer of 1000 samples
 
     return dataloader
 
@@ -370,7 +374,7 @@ def get_lr_wsd(step, max_steps, peak_lr, warmup_steps, decay_steps, min_lr_ratio
         return peak_lr
 
     # Phase 3: decay to min_lr over the final decay_steps
-    progress = (step - decay_start) / max(1, max_steps - decay_start)       # Since step > decay_start, the numerator is the number of steps since 
+    progress = (step - decay_start) / max(1, max_steps - decay_start)       # Since step >= decay_start, the numerator is the number of steps since 
     # decay started. The denominator is the number of decay steps or 1.
     progress = min(progress, 1.0)               # If step every exceeds max_steps, this holds the LR at min_lr
     min_lr = peak_lr * min_lr_ratio             # Min LR is a percentage of the peark LR, with the default being 10%
@@ -401,7 +405,7 @@ def calc_loss_batch(input_batch, target_batch, model, device):
         # Why the two flattens? The cross_entropy function expects predictions of shape (N, C), where N is the batch size and C is the number of classes
         # However, the logits tensor has the dims (batch_size, context_length, vocab_size) 
         # and the target_batch tensor has the dims (batch_size, context_length) 
-        # flatten(0, 1) merges the first two dimes, and the two tensors have the output dims: (batch_size * context_length, vocab_size)
+        # flatten(0, 1) merges the first two dims, and the two tensors have the output dims: (batch_size * context_length, vocab_size)
 
     return loss         # The loss is returned and loss.backward() is done outside autocast, which means backward() uses the same dtype that forward() used
 
@@ -433,6 +437,7 @@ def evaluate_model(model, val_loader, device, eval_num_batches):
 
     model.train()                   # Switching back to train mode
     return total_loss / max(1, batches_evaluated)
+    # Note: The val_loader is created by calling create_streaming_dataloader(). Due to shuffle(1000) on the webdataset in that function, the eval set differs every time evaluate_model() is called.
 
 
 def generate_samples(model, tokenizer, device, start_context="Every effort", max_new_tokens=30):
@@ -486,7 +491,7 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
     
     model.train()       # Switching to training mode; enables dropouts (no dropouts in eval mode); calculates and updates batch norms (no difference in RMSNorm behaviour between train and eval modes)
     
-    global_step = start_step         # Initialize step counter; this tracks the number of optimizer updates
+    global_step = start_step         # Initialize step counter; this tracks the number of optimizer updates.
     tokens_consumed = tokens_consumed_init         # Initialize tokens consumed; this variable is used only for logging
 
     n_to_skip = start_step * args.accumulation_steps                # Identifies the number of data shards/batches to skip
@@ -560,7 +565,8 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
             input_batch = tokens[:, :-1].to(device, non_blocking=True)          # Everything but the final token, since that's always a target token
             target_batch = tokens[:, 1:].to(device, non_blocking=True)          # Everything but the first token, since that's always an input token
             # Since device has been set to cuda:local_rank, calling .to(device) copies that variable to GPU memory. 
-            # With non_blocking=True, the variable is copied to page-locked CPU memory and the CPU is freed from waiting for the copy operation
+            # With non_blocking=True, the variable is copied from the page-locked CPU memory to the GPU and the CPU is freed from waiting for the copy operation
+
             # By default, a CUDA stream (which is a queue of GPU work) has the following steps: 
             # [copy batch N] → [forward N] → [backward N] → [optimizer N] → [copy batch N+1] → [forward N+1] ...
             # The n+1 batch's copy operation should be moved to a second stream for faster data loading; but this isn't necessary for text since the copy operation takes 0.1% of each step
@@ -611,7 +617,7 @@ def train_model_distributed(model, raw_model, train_loader, val_loader, optimize
                     )
 
                 optimizer.zero_grad()       # Clearing gradients after updating weights
-                global_step += 1 
+                global_step += 1            # Tracking the number of optimizer step. The number of forward/backward passes is this * accumulation_steps
                 tokens_consumed += tokens_per_step       # Track cumulative tokens
 
                 # End GPU timing after all CUDA work belonging to this update has been queued.
@@ -930,7 +936,7 @@ if __name__ == "__main__":
 
     # Enables TF32 tensor cores for float32 matmuls (Ampere+ GPUs, including L4/Ada). Controls FP32 matmul precision
     # Primarily affects FP32 matmuls outside the BF16 autocast region
-    torch.set_float32_matmul_precision("high")
+    torch.set_float32_matmul_precision("high")          # The max precision is "highest", which uses full fp32. "high" uses TF32 (TensorFloat-32) or a BF16x3 trick, depending on the hardware.
     
     logging.info(f"Established network connection with {dist.get_world_size()} GPUs. \
                 Number of GPUs visible to the local machine: {torch.cuda.device_count()}")
