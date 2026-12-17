@@ -8,6 +8,13 @@ hardware efficiency.
 **Start here:** [`0_pretraining_summary.ipynb`](0_pretraining_summary.ipynb), a one-page summary of the
 run with the key charts.
 
+**Training logs:** the public Weights & Biases project
+[SLM-Pretraining](https://forge.coreweave.com/wandb/nirajhforg-na/SLM-Pretraining/overview). The runs that make up
+the final model are listed under [W&B runs](#wb-runs).
+
+**Next stage:** this model was subsequently instruction-tuned in
+[SLM_Finetuning](https://github.com/NH53-write/SLM_Finetuning).
+
 ## Results
 
 | | |
@@ -75,6 +82,28 @@ shards (`tokens.npy` per sample). During training, shards are streamed, shuffled
    (resumes from checkpoints), with ~5 hours idle between them in total.
 3. **Performance pass.** After profiling, activation checkpointing was removed, dropout set to 0 and
    `optimize_ddp` enabled. The 300-step test is analysed in `9_throughput_comparison.ipynb`.
+
+### W&B runs
+
+The final model comes from these 9 runs, from 11 to 15 September 2026. Each run resumed from the latest checkpoint
+of the one before it. Other runs in the project, including an earlier attempt that was restarted from scratch, are
+not part of this model.
+
+| # | W&B run | Run ID | Start step | End step |
+|---|---|---|---|---|
+| 1 | [`visionary-resonance-32`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/qswthfs9) | `qswthfs9` | 0 | 1,000 |
+| 2 | [`tough-surf-33`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/g3tshdml) | `g3tshdml` | 1,000 | 2,000 |
+| 3 | [`logical-monkey-34`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/v3d5p3qf) | `v3d5p3qf` | 2,000 | 3,000 |
+| 4 | [`driven-spaceship-35`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/ezndr1xt) | `ezndr1xt` | 3,000 | 16,000 |
+| 5 | [`blooming-butterfly-40`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/3uuvkate) | `3uuvkate` | 16,000 | 22,000 |
+| 6 | [`spring-firebrand-42`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/o9lfhdi8) | `o9lfhdi8` | 22,000 | 28,000 |
+| 7 | [`lemon-field-43`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/lsixbtvj) | `lsixbtvj` | 28,000 | 41,000 |
+| 8 | [`graceful-serenity-46`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/tj2uymd3) | `tj2uymd3` | 41,000 | 47,000 |
+| 9 | [`jolly-dragon-53`](https://wandb.ai/nirajhforg-na/SLM-Pretraining/runs/5tqkc44m) | `5tqkc44m` | 47,000 | 48,500 |
+
+Most runs logged a few steps past their end step (at most 75) before stopping. The next run resumed from the
+checkpoint at the end step and repeated those steps, so `2_data_consolidation.ipynb` keeps only the resumed run's
+copy of them.
 
 ## Repository layout
 
